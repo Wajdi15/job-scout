@@ -5,13 +5,14 @@ from datetime import UTC, date, datetime, timedelta
 import json
 from pathlib import Path
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from .sources import Batch, Posting, Source, SourceError, canonical_url
 from .storage import private_path
 
 
 PROVIDERS = {
+    "lever": ("jobs.lever.co", r"/[a-z0-9_-]+/([a-f0-9-]{36})/?(?:apply/?)?"),
     "workable": ("apply.workable.com", r"/[a-z0-9_-]+/j/([a-z0-9]+)/?(?:apply/?)?"),
     "smartrecruiters": ("jobs.smartrecruiters.com", r"/[a-z0-9_-]+/(\d+)(?:-[^/]+)?/?"),
     "euraxess": ("euraxess.ec.europa.eu", r"/jobs/(\d+)/?"),
@@ -19,11 +20,41 @@ PROVIDERS = {
     "fraunhofer": ("jobs.fraunhofer.de", r"/job/[^/]+/(\d+)/?"),
     "academictransfer": ("www.academictransfer.com", r"/(?:en|nl)/jobs/(\d+)(?:/[^/]+)?/?"),
     "ashby": ("jobs.ashbyhq.com", r"/[a-z0-9_-]+/([a-f0-9-]{36})/?(?:application/?)?"),
+    "wttj": ("www.welcometothejungle.com", r"/(?:fr|en(?:-gb)?)/companies/([a-z0-9_-]+/jobs/[a-z0-9_-]+)/?"),
+    "staufenbiel": ("staufenbiel.de", r"/(?:index\.php/)?unternehmen/[^/]+/jobs/[^/]+/([a-f0-9-]{36})"),
+    "jobmesh": ("jobmesh.de", r"/job/([a-f0-9-]{36})"),
+    "make-it-in-germany": (
+        "www.make-it-in-germany.com",
+        r"/(?:en/working-in-germany/job-listings|de/arbeiten-in-deutschland/jobboerse)"
+        r"/job/job-([0-9]+-[a-z0-9]+(?:[.-][a-z0-9]+)+)",
+    ),
+    "englishjobs": ("englishjobs.de", r"/job/([a-z0-9]+-[a-z0-9]+)"),
+    "phdgermany": (
+        "www.daad.de",
+        r"/(?:en/studying-in-germany/phd-studies-research|de/in-deutschland-studieren/promovieren-forschen)"
+        r"/phd-germany/detail/[^/]+-([0-9]+)",
+    ),
+    "france-travail": ("candidat.francetravail.fr", r"/offres/recherche/detail/([a-z0-9]+)"),
+    "apec": ("www.apec.fr", r"/candidat/recherche-emploi\.html/emploi/detail-offre/([0-9]+[a-z])"),
+    "cnrs": ("emploi.cnrs.fr", r"/offres/(?:cdd|doctorant)/([a-z0-9-]+)/default\.aspx"),
+    "abg": ("emploi.abg.asso.fr", r"/(?:fr|en)/candidatOffres/show/id_offre/([0-9]+)(?:/job/[^/]+)?"),
 }
-RESEARCH_PROVIDER_NAMES = {"euraxess", "inria", "fraunhofer", "academictransfer"}
+ALTERNATE_HOSTS = {
+    "lever": {"jobs.eu.lever.co"},
+    "englishjobs": {
+        "englishjobsearch.at", "englishjobs.be", "englishjobsearch.ch", "englishjobs.cz",
+        "englishjobs.dk", "englishjobs.es", "englishjobs.fi", "englishjobs.fr",
+        "englishjobs.hu", "englishjobs.it", "englishjobs.lu", "englishjobsearch.nl",
+        "englishjobs.no", "englishjobs.pl", "englishjobs.pt", "englishjobs.ro", "englishjobsearch.se",
+    },
+}
+# This directory leads to job boards but has no individual job postings to import.
+COVERAGE_PROVIDERS = PROVIDERS.keys() | {"research-in-germany"}
+RESEARCH_PROVIDER_NAMES = {"euraxess", "inria", "fraunhofer", "academictransfer", "phdgermany", "cnrs", "abg"}
 RESEARCH_MARKER = ":research:"
 MAX_BYTES = 4 * 1024 * 1024
 MAX_AGE = timedelta(hours=6)
+DEFAULT_RESEARCH_DAYS = 3
 STATUS = {"ok", "partial", "error"}
 
 
@@ -65,17 +96,24 @@ def posting_identity(provider, value):
         return None
     parts = urlsplit(safe)
     host, pattern = PROVIDERS[provider]
-    if parts.hostname != host:
+    if parts.hostname != host and parts.hostname not in ALTERNATE_HOSTS.get(provider, ()):
         return None
     match = re.fullmatch(pattern, parts.path, re.I)
     if match is None:
         return None
     path = parts.path.rstrip("/") or "/"
-    if provider == "workable" and path.lower().endswith("/apply"):
+    if provider in {"workable", "lever"} and path.lower().endswith("/apply"):
         path = path[:-len("/apply")]
     if provider == "ashby" and path.lower().endswith("/application"):
         path = path[:-len("/application")]
-    return match.group(1).casefold(), urlunsplit(("https", host, path, "", ""))
+    identifier = match.group(1).casefold()
+    query = ""
+    if provider == "phdgermany":
+        # Without this parameter the detail route can show a different vacancy.
+        if parse_qs(parts.query, keep_blank_values=True).get("phd-id") != [identifier]:
+            return None
+        query = f"phd-id={identifier}"
+    return identifier, urlunsplit(("https", parts.hostname, path, query, ""))
 
 
 def _optional_date(value):
@@ -86,6 +124,16 @@ def _optional_date(value):
     if len(value) == 10:
         return date.fromisoformat(value).isoformat()
     return _timestamp(value).isoformat()
+
+
+def publication_day(value, now):
+    """Use the search timezone for timestamped dates and preserve date-only values."""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value) if len(value) == 10 else _timestamp(value).astimezone(now.tzinfo).date()
+    except (TypeError, ValueError):
+        return None
 
 
 def _required_text(value, limit):
@@ -120,7 +168,7 @@ def _job(provider, row, now):
     )
 
 
-def load_research(filename: str | Path, *, now=None, max_age=MAX_AGE) -> Research:
+def load_research(filename: str | Path, *, now=None, max_age=MAX_AGE, publication_days=None) -> Research:
     """Validate a private bundle before changing the jobs database."""
     path = private_path(filename)
     if not path.is_file():
@@ -142,7 +190,7 @@ def load_research(filename: str | Path, *, now=None, max_age=MAX_AGE) -> Researc
     coverage = report.get("coverage")
     if (
         not isinstance(coverage, dict) or not coverage
-        or any(key not in PROVIDERS or not isinstance(value, str) or value not in STATUS
+        or any(key not in COVERAGE_PROVIDERS or not isinstance(value, str) or value not in STATUS
                for key, value in coverage.items())
     ):
         raise ValueError("Use a supported source and status for research coverage.")
@@ -160,6 +208,11 @@ def load_research(filename: str | Path, *, now=None, max_age=MAX_AGE) -> Researc
             raise ValueError("An unavailable source cannot supply verified postings.")
         try:
             job = _job(provider, row, now)
+            if publication_days is not None:
+                day = publication_day(job.published_at, now)
+                if day is None or not 0 <= (now.date() - day).days <= publication_days:
+                    raise ValueError("Expected a confirmed publication date within the search window.")
+                _required_text(row.get("publication_evidence"), 400)
         except ValueError:
             rejected[provider] += 1
             continue

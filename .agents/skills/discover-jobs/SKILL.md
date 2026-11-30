@@ -1,6 +1,6 @@
 ---
 name: discover-jobs
-description: Search public job boards and build Job Scout's private shortlist when the user asks to search for jobs.
+description: Search public job boards and update Job Scout's private rankings. Use for search and /research in Job Scout.
 ---
 
 For a single source scout task, return public posting URLs and the requested
@@ -25,3 +25,30 @@ facts. For the Job Scout `search` command in chat, run the full workflow below.
 
 Use a feed-only `python -m job_scout search` when web research is unavailable.
 Keep the source coverage report accurate. The workflow runs on demand.
+
+## Public-board research
+
+Use this mode for `/research`. Read the active private
+`search_preferences.yaml`. Use its preferred titles, aliases, regions and topics
+as public query terms. Check the limit for each profile in `max_age_days`
+and use three days where it is unset. Candidate evidence and contact details
+stay local.
+
+1. Search beyond the configured employer feeds. Try other public platforms and
+   unconfigured employer boards using several title and location combinations.
+   Use [the research guide](references/public-research.md) as the source checklist.
+   Include the German industry boards, every EnglishJobs country board, and the
+   French industry and research boards. Follow Research in Germany to its linked
+   vacancy boards. Apply the configured filters when ranking the results.
+2. Open the official posting. Confirm it is accepting applications and its
+   original publication date falls inside the active window. Include the date
+   and the official field or visible label that establishes it. Search-engine
+   crawl dates and first-seen dates cannot establish publication. Note partial
+   and unavailable sources. When a source is blocked, continue on other boards.
+3. Import the private bundle and regenerate the recent list with
+   `python -m job_scout research --research "/absolute/private/path/research_jobs.json"`.
+   This merges dated discoveries with saved postings and ranks the Top 30 by
+   verified fit. If the count is low, broaden role aliases and sources within
+   the active scope and keep publication and eligibility checks in place.
+4. Share the actual count and link to the local `top_30_job_scores.html`. Keep
+   job details and evidence in the local report.

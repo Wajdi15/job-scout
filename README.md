@@ -27,6 +27,13 @@ python -m job_scout search
 
 Use `search --research "/absolute/private/path/research_jobs.json"` to import
 a fresh web research bundle. [See the bundle format and sources.](.agents/skills/discover-jobs/references/public-research.md)
+
+Type **`/research`** in the Job Scout chat to search additional
+public boards and update `top_30_job_scores.html` in private storage. This mode
+requires confirmed publication dates, follows each active profile's age limit
+and defaults to three days when a limit is unset. It combines eligible dated
+discoveries and saved jobs, then orders the Top 30 by fit. The corresponding
+terminal command is `python -m job_scout research --research "/absolute/private/path/research_jobs.json"`.
 The command uses the private candidate facts file or the configured private
 engine's verified facts. Use `--candidate-facts` to specify a different local
 file.

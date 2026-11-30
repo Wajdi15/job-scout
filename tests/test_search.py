@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from job_scout.jobs import collect_jobs
-from job_scout.research import load_research
+from job_scout.research import load_research, posting_identity
 from job_scout.search import search
 from job_scout.sources import Batch, Posting, Source, fetch_source
 from job_scout.storage import PROJECT_ROOT
@@ -30,6 +30,51 @@ def bundle(root, rows, *, name="research_jobs.json", checked=None, coverage=None
 
 
 class PublicResearchTests(unittest.TestCase):
+    def test_new_public_boards_admit_only_individual_vacancy_urls(self):
+        uuid = "00000000-0000-0000-0000-000000000001"
+        listings = {
+            "staufenbiel": (f"https://staufenbiel.de/unternehmen/example/jobs/engineer/{uuid}", uuid),
+            "jobmesh": (f"https://jobmesh.de/job/{uuid}", uuid),
+            "make-it-in-germany": (
+                "https://www.make-it-in-germany.com/en/working-in-germany/job-listings/job/job-10000-1000000001-S",
+                "10000-1000000001-s",
+            ),
+            "englishjobs": ("https://englishjobsearch.ch/job/fictional-listing", "fictional-listing"),
+            "france-travail": ("https://candidat.francetravail.fr/offres/recherche/detail/000AAAA", "000aaaa"),
+            "apec": ("https://www.apec.fr/candidat/recherche-emploi.html/emploi/detail-offre/179000001W", "179000001w"),
+            "cnrs": ("https://emploi.cnrs.fr/Offres/Doctorant/UMR0000-EXAMPLE-001/Default.aspx", "umr0000-example-001"),
+            "abg": ("https://emploi.abg.asso.fr/fr/candidatOffres/show/id_offre/10101/job/example", "10101"),
+        }
+        for source, (url, identifier) in listings.items():
+            with self.subTest(source=source):
+                self.assertEqual(posting_identity(source, url + "?utm_source=fixture"), (identifier, url))
+                self.assertIsNone(posting_identity(source, url.rsplit("/", 1)[0]))
+        self.assertIsNone(posting_identity("englishjobs", "https://englishjobs.de/clickout/fictional-listing"))
+        self.assertIsNone(posting_identity("englishjobs", "https://englishjobs.de.example.invalid/job/fictional-listing"))
+        german_url = ("https://www.make-it-in-germany.com/de/arbeiten-in-deutschland/"
+                      "jobboerse/job/job-10000-fictional.123-S")
+        self.assertEqual(posting_identity("make-it-in-germany", german_url), ("10000-fictional.123-s", german_url))
+
+    def test_research_directory_coverage_and_daad_posting_identifier(self):
+        url = ("https://www.daad.de/en/studying-in-germany/phd-studies-research/"
+               "phd-germany/detail/example-doctoral-position-10101")
+        self.assertEqual(posting_identity("phdgermany", url + "/?phd-id=10101&phd-offset=2"),
+                         ("10101", url + "?phd-id=10101"))
+        self.assertIsNone(posting_identity("phdgermany", url))
+        self.assertIsNone(posting_identity("phdgermany", url + "?phd-id=10102"))
+        self.assertIsNone(posting_identity("phdgermany", url + "?phd-id=10101&phd-id=10102"))
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            directory_row = row("research-in-germany", "https://www.research-in-germany.org/funding-jobs.html")
+            daad_row = row("phdgermany", url + "?phd-id=10101")
+            research = load_research(bundle(
+                root, [directory_row, daad_row], checked=NOW,
+                coverage={"research-in-germany": "ok", "phdgermany": "ok"},
+            ), now=NOW)
+            self.assertEqual(research.rejected["research-in-germany"], 1)
+            self.assertEqual(research.postings["research-in-germany"], [])
+            self.assertEqual(research.postings["phdgermany"][0].source_id, "10101")
+
     def test_rejects_non_posting_urls_closed_items_and_stale_inputs(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -105,6 +150,38 @@ class PublicResearchTests(unittest.TestCase):
             self.assertTrue(report["profiles"]["research"][0]["public_page_summary"])
             self.assertEqual(search(data_dir=root, research_file=p)["new_matches"], 0)
             self.assertTrue((root / "search_run.json").is_file())
+
+    def test_public_research_requires_confirmed_dates_and_writes_top_by_fit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / "search_preferences.yaml").write_text(
+                "version: 1\nprofiles:\n  industry: {}\n  research: {max_age_days: 2}\n", encoding="utf-8"
+            )
+            (root / "candidate_facts.yaml").write_text(
+                "experience:\n- evidence:\n  - id: EXAMPLE-E1\n    statement: Built Python tests and automated testing.\n",
+                encoding="utf-8",
+            )
+            (root / "job_sources.yaml").write_text("Invalid watchlist", encoding="utf-8")
+            today = datetime.now().astimezone().date()
+            metadata = {"published_at": today.isoformat(), "publication_evidence": "Official datePosted"}
+            lever_url = "https://jobs.eu.lever.co/example/00000000-0000-0000-0000-000000000001"
+            strong = {**row("lever", lever_url + "/apply?utm_source=fixture"), **metadata,
+                      "title": "Fictional Backend Engineer"}
+            weak = {**row(), **metadata, "summary": "Requirements: Python and Terraform."}
+            undated = row(url="https://jobs.inria.fr/public/classic/en/offres/2026-00002")
+            old = {**row(url="https://jobs.inria.fr/public/classic/en/offres/2026-00003"), **metadata,
+                   "published_at": (today - timedelta(days=5)).isoformat()}
+            unverified = {**row(url="https://jobs.inria.fr/public/classic/en/offres/2026-00004"),
+                          "published_at": today.isoformat()}
+            p = bundle(root, [weak, strong, undated, old, unverified], coverage={"inria": "ok", "lever": "ok"})
+            summary = search(data_dir=root, research_file=p, public_only=True)
+            self.assertEqual(summary["new_postings"], 2)
+            self.assertEqual(sum(check["rejected"] for check in summary["coverage"]), 3)
+            self.assertEqual(summary["recent_top"], [2, 1])
+            report = (root / "top_30_job_scores.html").read_text(encoding="utf-8")
+            self.assertIn(lever_url, report)
+            self.assertLess(report.index("Fictional Backend Engineer"), report.index("Fictional Research Engineer"))
+            self.assertIn(today.isoformat(), report)
 
     def test_web_only_handoff_requires_fresh_matching_verification(self):
         with TemporaryDirectory() as directory:

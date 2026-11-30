@@ -1,7 +1,7 @@
 """Rank a local collection and write private job reports."""
 
 from contextlib import closing
-from datetime import date, datetime
+from datetime import datetime
 from html import escape
 import json
 from pathlib import Path
@@ -14,13 +14,15 @@ from .jobs import DATABASE_NAME
 from .matching import extract_criteria, load_candidate, match_criteria, normalized, phrase_pattern
 from .preferences import SearchProfile, load_preferences
 from .sources import canonical_url
-from .research import RESEARCH_MARKER, RESEARCH_PROVIDER_NAMES
+from .research import DEFAULT_RESEARCH_DAYS, RESEARCH_MARKER, RESEARCH_PROVIDER_NAMES, publication_day
 from .storage import private_data_file
 
 
 REPORT_JSON = "ranked_jobs.json"
 REPORT_HTML = "ranked_jobs.html"
+RECENT_REPORT_HTML = "top_30_job_scores.html"
 SHORTLIST_LIMIT = 10
+RECENT_LIMIT = 30
 RESEARCH_ROLE = re.compile(r"\b(?:research engineer|research scientist|research associate|"
                            r"research fellow|ingenieur de recherche|doctorant|postdoc)\b")
 FILTER_FIELDS = {
@@ -78,13 +80,8 @@ def _preferences(posting, profile):
 
 
 def _is_older(value, max_days, now):
-    if not value or max_days is None:
-        return False
-    try:
-        value = date.fromisoformat(value[:10])
-    except ValueError:
-        return False
-    return (now.date() - value).days > max_days
+    day = publication_day(value, now)
+    return max_days is not None and day is not None and (now.date() - day).days > max_days
 
 
 def _profile_name(posting):
@@ -182,6 +179,8 @@ def _card(job):
     score = "insufficient evidence" if job["fit_score"] is None else f'{job["fit_score"]}/100'
     summary = (f'{link} · {_e(job["employer"])} · Fit {_e(score)} '
                f'· Eligibility {_e(job["eligibility"])} · {job["match_count"]} criteria')
+    if job["published_at"]:
+        summary += f' · Published {_e(job["published_at"][:10])}'
     eligibility = "".join(
         f'<li><b>{_e(check["check"])} · {_e(check["status"])}</b> — {_e(check["detail"])}'
         + (f' <q>{_e(check["posting_excerpt"])}</q>' if check["posting_excerpt"] else "")
@@ -206,6 +205,21 @@ def _card(job):
             + f"<h4>Eligibility</h4><ul>{eligibility}</ul><h4>Why it matches and where it falls short</h4>"
             + (f"<ul>{criteria}</ul>" if criteria else "<p>No technical criteria recognized in the collected description.</p>")
             + "</details>")
+
+
+def _document(title, body):
+    return (
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="referrer" content="no-referrer">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
+        f'<title>{_e(title)}</title>'
+        '<style>body{font:16px/1.55 system-ui;max-width:65rem;margin:2rem auto;padding:0 1rem;color:#17242b}'
+        'details{border:1px solid #ccd7da;border-radius:.4rem;padding:.7rem;margin:.55rem 0}'
+        'summary{cursor:pointer}a{color:#075a78}li{margin:.4rem 0}small{color:#41565e}'
+        'h4{margin-bottom:.25rem}section{margin:2rem 0}</style>'
+        f'<body><h1>{_e(title)}</h1>{body}</body></html>'
+    )
 
 
 def render_report(report):
@@ -239,24 +253,50 @@ def render_report(report):
             + (f"<p>Web research skipped: {_e(skipped)}</p>" if skipped else "")
             + "</details>"
         )
-    return (
-        '<!doctype html><html lang="en"><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<meta name="referrer" content="no-referrer">'
-        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">'
-        '<title>Private job rankings</title>'
-        '<style>body{font:16px/1.55 system-ui;max-width:65rem;margin:2rem auto;padding:0 1rem;color:#17242b}'
-        'details{border:1px solid #ccd7da;border-radius:.4rem;padding:.7rem;margin:.55rem 0}'
-        'summary{cursor:pointer}a{color:#075a78}li{margin:.4rem 0}small{color:#41565e}'
-        'h4{margin-bottom:.25rem}section{margin:2rem 0}</style>'
-        '<body><h1>Private job rankings</h1>'
+    return _document("Private job rankings", (
         f'<p>{report["job_count"]} postings evaluated · {_e(report["generated_at"][:10])}</p>'
         '<p>Fit reflects recognized technical criteria and verified evidence. '
         'Required criteria carry 3 points, responsibilities 2, and preferred criteria 1. '
         'Direct evidence earns full credit, listed experience 60%, related experience 35%, and gaps 0%. '
         'Open a job to see the evidence and eligibility checks.</p>'
-        + search_details + "".join(sections) + "</body></html>"
+        + search_details + "".join(sections)
+    ))
+
+
+def write_recent_top(profiles, now, data_dir=None):
+    """Write the recent Top 30 from the private ranking and return its job IDs."""
+    report = json.loads(private_data_file(REPORT_JSON, data_dir).read_text(encoding="utf-8"))
+    limits = {name: profile.max_age_days or DEFAULT_RESEARCH_DAYS for name, profile in profiles.items()}
+    recent = []
+    for name, jobs in report["profiles"].items():
+        for job in jobs:
+            published = publication_day(job["published_at"], now)
+            if published is None or not 0 <= (now.date() - published).days <= limits[name]:
+                continue
+            if (not job["fit_score"] or job["match_count"] < 2 or not job["direct_matches"]
+                    or job["excluded"] or job["eligibility"] == "unmet"
+                    or any(check["check"] == "Latest source check" for check in job["eligibility_checks"])):
+                continue
+            recent.append((job, published))
+    recent.sort(key=lambda item: (-item[0]["fit_score"], item[0]["eligibility"] != "met",
+                                  -item[0]["direct_matches"], -item[1].toordinal(), item[0]["id"]))
+    selected = {}
+    for job, published in recent:
+        identity = tuple(normalized(job[key]) for key in ("employer", "title", "location"))
+        selected.setdefault(identity, {**job, "published_at": published.isoformat()})
+        if len(selected) == RECENT_LIMIT:
+            break
+    jobs = list(selected.values())
+    cards = "".join(f"<li>{_card(job)}</li>" for job in jobs)
+    body = (
+        f'<p>{len(jobs)} dated postings ranked by fit · {_e(now.date())}</p>'
+        f'<p>Publication windows in days before today · Industry {limits["industry"]} · Research {limits["research"]}</p>'
+        '<p>Open a job to see its confirmed publication date, matching criteria, and eligibility.</p>'
+        + (f"<ol>{cards}</ol>" if cards else "<p>No postings met the recent ranking criteria.</p>")
+        + f'<p><a href="{REPORT_HTML}">Review all jobs and source coverage</a></p>'
     )
+    _atomic_write(private_data_file(RECENT_REPORT_HTML, data_dir), _document("Top 30 recent jobs", body))
+    return [job["id"] for job in jobs]
 
 
 def rank_jobs(candidate_facts=None, data_dir=None, *, now=None, new_since=None,

@@ -26,10 +26,13 @@ def main() -> int:
     search = commands.add_parser("search", help="collect, optionally import public research, and rank new jobs")
     search.add_argument("--candidate-facts", help="absolute path to verified candidate facts YAML")
     search.add_argument("--research", help="absolute path to a private public-research bundle")
+    research = commands.add_parser("research", help="rank verified, recently published public jobs")
+    research.add_argument("--candidate-facts", help="absolute path to verified candidate facts YAML")
+    research.add_argument("--research", required=True, help="absolute path to verified public research")
     stage = commands.add_parser("tailor-stage", help="run an existing local résumé quality gate")
     stage.add_argument("stage", choices=("snapshot", "compile", "validate"))
     stage.add_argument("application_dir")
-    for command in (check, init, validate, collect, rank, check_tailor, select, stage, search, link):
+    for command in (check, init, validate, collect, rank, check_tailor, select, stage, search, research, link):
         command.add_argument("--data-dir", default=os.environ.get("JOB_SCOUT_DATA_DIR"))
     args = parser.parse_args()
 
@@ -37,10 +40,11 @@ def main() -> int:
         if args.command == "check-data-dir":
             private_data_dir(args.data_dir)
             print("Private data directory is outside the checkout.")
-        elif args.command == "search":
+        elif args.command in ("search", "research"):
             from .search import search as run_search
 
-            summary = run_search(args.candidate_facts, args.data_dir, research_file=args.research)
+            summary = run_search(args.candidate_facts, args.data_dir, research_file=args.research,
+                                 public_only=args.command != "search")
             print(f"Reviewed {summary['reviewed']} jobs; {summary['new_postings']} new postings; "
                   f"{summary['new_matches']} new shortlist matches.")
             failed = sum(check["status"] != "ok" for check in summary["coverage"])
@@ -48,6 +52,8 @@ def main() -> int:
             if summary["skipped_research"]:
                 print(f"Public research sources skipped: {len(summary['skipped_research'])}.")
             print("Saved the shortlist and coverage report in private storage.")
+            if "recent_top" in summary:
+                print(f"Saved {len(summary['recent_top'])} dated jobs in the private Top 30 report.")
             return 1 if failed else 0
         elif args.command == "job-link":
             from .tailoring import _report_choice
